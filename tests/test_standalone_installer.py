@@ -1578,3 +1578,159 @@ def test_a_pip_that_succeeds_returns_at_once_and_leaves_what_it_started(children
     assert outcome == [True]
     assert time.monotonic() - began < 2, "setup waited on output left open after a success"
     assert beating(pip / "build"), "setup ended what a successful pip started"
+
+
+# --------------------------------------------------------------------------
+# a private Python that reads only its own packages
+# --------------------------------------------------------------------------
+
+# Bootstraps pip from the copy Python carries, so nothing is downloaded.
+GET_PIP_OFFLINE = """import runpy, sys
+sys.argv = ["ensurepip"]
+runpy.run_module("ensurepip", run_name="__main__")
+"""
+
+
+def probe_wheel(folder: Path) -> Path:
+    """A package with nothing in it, as a wheel pip installs with no index."""
+    import zipfile
+    path = folder / "upflow2x_probe-1.0-py3-none-any.whl"
+    dist = "upflow2x_probe-1.0.dist-info"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("upflow2x_probe/__init__.py", "")
+        zf.writestr(f"{dist}/METADATA",
+                    "Metadata-Version: 2.1\nName: upflow2x-probe\nVersion: 1.0\n")
+        zf.writestr(f"{dist}/WHEEL",
+                    "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        zf.writestr(f"{dist}/RECORD", "")
+    return path
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows' embeddable Python reads a ._pth")
+def test_the_private_python_reads_only_its_own_packages(tmp_path, monkeypatch):
+    """With site on, the private Python also read the user's own packages for
+    its version, ahead of its own, and pip took a package with only metadata
+    there for one installed, so it was never installed here. Set up fresh,
+    reused on a second run, then given a package, offline. The Python is this
+    one's own, laid out as python.org's embeddable one, with the standard
+    library read from where this one is installed."""
+    import io
+    import zipfile
+    xy = f"{sys.version_info[0]}{sys.version_info[1]}"
+    base = Path(sys.base_prefix)
+    landmark = io.BytesIO()
+    zipfile.ZipFile(landmark, "w").close()
+    runtime = io.BytesIO()
+    with zipfile.ZipFile(runtime, "w") as zf:
+        for path in [base / "python.exe", *base.glob("*.dll")]:
+            zf.write(path, path.name)
+        zf.writestr(f"python{xy}.zip", landmark.getvalue())
+        zf.writestr(f"python{xy}._pth", "\n".join([
+            f"python{xy}.zip", str(base / "Lib"), str(base / "DLLs"), ".", "",
+            "# Uncomment to run site.main() automatically", "#import site", ""]))
+    downloads = {gui.PYTHON_WIN_EMBED_URL: runtime.getvalue(),
+                 gui.GET_PIP_URL: GET_PIP_OFFLINE.encode()}
+    monkeypatch.setattr(gui, "_download_with_progress", lambda url, callback=None: downloads[url])
+    # The user's own packages for this Python version: only the metadata of
+    # the package setup installs, and a module of its own.
+    roaming = tmp_path / "Roaming"
+    user_site = roaming / "Python" / f"Python{xy}" / "site-packages"
+    (user_site / "upflow2x_probe-1.0.dist-info").mkdir(parents=True)
+    (user_site / "upflow2x_probe-1.0.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: upflow2x-probe\nVersion: 1.0\n")
+    (user_site / "user_only.py").write_text("")
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    probe_wheel(wheels)
+    for name, value in {"APPDATA": roaming, "LOCALAPPDATA": tmp_path / "Local",
+                        "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": wheels,
+                        "PIP_CONFIG_FILE": os.devnull, "PIP_NO_CACHE_DIR": "1",
+                        "PIP_DISABLE_PIP_VERSION_CHECK": "1"}.items():
+        monkeypatch.setenv(name, str(value))
+    app = window(repo_root=tmp_path / "Upflow2x", source_root=tmp_path / "bundle")
+    app._pulse = lambda label: None
+    app.source_root.mkdir()
+    (app.source_root / "requirements.txt").write_text("upflow2x-probe\n")
+    (app.repo_root / "PluginProbe").mkdir(parents=True)
+    (app.repo_root / "PluginProbe" / "__main__.py").write_text("print('plugin ran')\n")
+
+    python = app._setup_embedded_python_windows()
+    assert python, app.logged
+    pth = next((app.repo_root / "python").glob("python*._pth"))
+    fresh = pth.read_text(encoding="utf-8")
+    assert gui._find_embedded_python(app.repo_root, app._run_child) == python
+    assert pth.read_text(encoding="utf-8") == fresh
+    assert app._install_packages(python)
+
+    own = app.repo_root / "python" / "Lib" / "site-packages"
+    found = subprocess.run(
+        [python, "-c", "import importlib.util as u, pip, upflow2x_probe; "
+                       "print(pip.__file__); print(upflow2x_probe.__file__); "
+                       "print(u.find_spec('user_only'))"],
+        cwd=tmp_path, capture_output=True, text=True)
+    assert found.returncode == 0, found.stderr
+    pip_at, probe_at, user_only = found.stdout.splitlines()
+    assert Path(probe_at).parent.parent == own, "pip took the user's package for installed"
+    assert Path(pip_at).parent.parent == own
+    assert user_only == "None", "it read the user's own packages"
+    plugin = subprocess.run([python, "-m", "PluginProbe"], cwd=tmp_path, capture_output=True,
+                            text=True)
+    assert plugin.stdout.strip() == "plugin ran", plugin.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows' embeddable Python reads a ._pth")
+def test_a_private_python_setup_cannot_repair_stops_setup_and_is_kept(setup, monkeypatch):
+    """Setup reused a private Python whose ._pth it could not write, so it
+    still read the user's own packages, and installed into it. Now setup
+    stops and says why, and neither uses nor replaces that Python."""
+    import stat
+    app, scripts = setup
+    monkeypatch.setattr(gui, "_find_embedded_python", REAL_FIND_EMBEDDED_PYTHON)
+    monkeypatch.setattr(gui, "_check_python", lambda path, run: True)
+    app._run_child = lambda args, **kwargs: subprocess.CompletedProcess(args, 0, "", "")
+    exe = gui._embedded_python_exe(app.repo_root)
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"private Python")
+    left = ("python311.zip\n.\n\n# Uncomment to run site.main() automatically\n"
+            "import site\n..\n")
+    pth = exe.parent / "python311._pth"
+    pth.write_text(left, encoding="utf-8")
+    app._setup_embedded_python = lambda: pytest.fail("replaced the Python")
+    app._install_packages = lambda path: pytest.fail("installed into it as it was")
+    logged = []
+    app._log = lambda msg, tag=None: logged.append((msg, tag))
+    app._on_finish = mock.Mock()
+    os.chmod(pth, stat.S_IREAD)
+    try:
+        app._run_install()
+    finally:
+        os.chmod(pth, stat.S_IREAD | stat.S_IWRITE)
+    assert not app.install_done
+    assert any("could not update" in msg and str(pth) in msg and tag == "err"
+               for msg, tag in logged), logged
+    assert exe.read_bytes() == b"private Python"
+    assert pth.read_text(encoding="utf-8") == left
+    assert not (scripts / "Upflow2x.lua").exists()
+    app._on_finish.assert_called_once()
+
+
+def test_a_python_the_user_chose_is_used_as_it_is(tmp_path, monkeypatch):
+    """Only setup's own private Python is changed. A Python the user runs
+    setup with keeps its ._pth, and so its own packages, and its pip runs as
+    before."""
+    own = tmp_path / "own"
+    own.mkdir()
+    exe = own / "python.exe"
+    exe.write_bytes(b"")
+    left = "python311.zip\n.\nimport site\n"
+    (own / "python311._pth").write_text(left, encoding="utf-8")
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    assert gui._find_system_python(lambda args: subprocess.CompletedProcess(args, 0)) == str(exe)
+    pip = FakePip(PIP_OUTPUT)
+    monkeypatch.setattr(gui.subprocess, "Popen", pip)
+    app = window()
+    app._pulse = lambda label: None
+    assert app._install_packages(str(exe))
+    assert pip.args[:4] == [str(exe), "-m", "pip", "install"]
+    assert (own / "python311._pth").read_text(encoding="utf-8") == left

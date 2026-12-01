@@ -13,6 +13,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import ctypes
+import errno
 import io
 import locale
 import os
@@ -24,6 +25,7 @@ import ssl
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.request
@@ -323,19 +325,22 @@ def _find_system_python(run) -> str | None:
 
 
 def _patch_pth(text: str) -> str:
-    """Make the embeddable Python able to run the plugin.
+    """Make the embeddable Python able to run the plugin, from its own
+    folders only.
 
     A ._pth file replaces sys.path outright, so without the plugin folder in
     it `python -m Stages.resolve_smooth` fails with No module named 'Stages'.
     Entries are relative to the ._pth file, which sits in <plugin>/python.
+    Its packages folder is listed too, in place of `import site`, which setup
+    used to turn on. site also put the user's own packages for this Python
+    version ahead of it, and pip took a package there for one installed here.
     """
-    lines = [("import site" if line.strip() == "#import site" else line)
+    lines = [("#import site" if line.strip() == "import site" else line)
              for line in text.splitlines()]
     stripped = [line.strip() for line in lines]
-    if ".." not in stripped:
-        lines.append("..")
-    if "import site" not in stripped:
-        lines.append("import site")
+    for entry in ("..", "Lib\\site-packages"):
+        if entry not in stripped:
+            lines.append(entry)
     return "\n".join(lines) + "\n"
 
 
@@ -345,15 +350,43 @@ def _embedded_python_exe(repo_root: Path) -> Path:
     return repo_root / "python" / "bin" / "python3"
 
 
+def _replace_text(path: Path, text: str) -> None:
+    """Write text over path by way of a new file beside it, which takes
+    path's place only once it is written in full. A write that fails partway,
+    say on a full disk, leaves path as it was."""
+    fd, staged = tempfile.mkstemp(prefix=path.name + ".", suffix=".new", dir=path.parent)
+    os.close(fd)
+    try:
+        with open(staged, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(staged, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(staged)
+        raise
+
+
 def _find_embedded_python(repo_root: Path, run) -> str | None:
     exe = _embedded_python_exe(repo_root)
-    # Older installers left the ._pth without the plugin folder. Repair it
-    # before reusing this Python, or the panel still cannot import Stages.
-    for pth in exe.parent.glob("python*._pth"):
-        try:
-            pth.write_text(_patch_pth(pth.read_text(encoding="utf-8")), encoding="utf-8")
-        except OSError:
-            pass
+    # Older installers left the Windows ._pth without the plugin folder, or
+    # with `import site`, which reads the user's own packages too. Repair it
+    # before reusing this Python. One setup can't repair would still read
+    # them, and may work all the same, so setup stops rather than reuse or
+    # replace it. A read-only ._pth is left so. Only Windows' embeddable
+    # Python reads a ._pth; the one on a Mac is not setup's to change.
+    if sys.platform.startswith("win"):
+        for pth in exe.parent.glob("python*._pth"):
+            try:
+                text = pth.read_text(encoding="utf-8")
+                if _patch_pth(text) != text:
+                    if not os.access(pth, os.W_OK):
+                        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+                    _replace_text(pth, _patch_pth(text))
+            except OSError as exc:
+                raise OSError(f"Setup could not update {pth} ({exc.strerror or exc}), "
+                              "so it left that Python as it was.") from exc
     if exe.exists() and _check_python(str(exe), run):
         result = run([str(exe), "-m", "pip", "--version"])
         if result.returncode == 0:
@@ -814,8 +847,7 @@ class InstallerApp:
             zf.extractall(python_dir)
 
         for pth in python_dir.glob("python*._pth"):
-            pth.write_text(_patch_pth(pth.read_text(encoding="utf-8")),
-                           encoding="utf-8")
+            _replace_text(pth, _patch_pth(pth.read_text(encoding="utf-8")))
 
         python_exe = str(python_dir / "python.exe")
         if not Path(python_exe).exists():

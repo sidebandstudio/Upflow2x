@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import io
+import os
 import subprocess
 import sys
 import tarfile
@@ -502,20 +504,33 @@ def test_panel_defaults_are_values_the_stage_accepts(tmp_path):
     assert conf["format"] in FORMATS
 
 
+# The ._pth in python.org's embeddable zip, what setup makes of it, and what
+# older setups left, with site turned on, and later the plugin folder too.
+STOCK_PTH = "python311.zip\n.\n\n# Uncomment to run site.main() automatically\n#import site\n"
+PRIVATE_PTH = STOCK_PTH + "..\nLib\\site-packages\n"
+LEGACY_PTH = [STOCK_PTH.replace("#import site", "import site"),
+              STOCK_PTH.replace("#import site", "import site") + "..\n"]
+
+
 def test_the_private_python_can_import_the_plugin():
-    """A ._pth replaces sys.path, so the plugin folder has to be listed in it."""
+    """A ._pth replaces sys.path, so the plugin folder has to be listed in it,
+    and so does the Python's own packages folder. `import site` would add that
+    too, but ahead of it the user's own packages for the same Python version."""
     import importlib
     gui = importlib.import_module("Installer.gui_installer")
-    stock = "python311.zip\n.\n\n# Uncomment to run site.main() automatically\n#import site\n"
-    patched = gui._patch_pth(stock).splitlines()
+    patched = gui._patch_pth(STOCK_PTH).splitlines()
     assert ".." in patched, "python -m Stages.resolve_smooth would not find Stages"
-    assert "import site" in patched and "#import site" not in patched
+    assert "Lib\\site-packages" in patched, "it would not find its own packages"
+    assert "import site" not in patched, "it would read the user's own packages too"
     assert gui._patch_pth("\n".join(patched)).splitlines() == patched, "not idempotent"
 
 
-def test_a_reinstall_repairs_the_private_python_it_reuses(tmp_path, monkeypatch):
-    """Older installers left the ._pth without the plugin folder. Reusing that
-    Python as it was would keep the panel failing with No module named Stages."""
+@pytest.mark.parametrize("left", LEGACY_PTH, ids=["site on", "site on, plugin folder"])
+def test_a_reinstall_repairs_the_private_python_it_reuses(tmp_path, monkeypatch, left):
+    """Older installers left the ._pth without the plugin folder, which kept
+    the panel failing with No module named Stages, and with site on, so pip
+    took a package in the user's own folder for one installed. The ._pth is
+    repaired before the Python and its pip are checked and reused."""
     import importlib
     gui = importlib.import_module("Installer.gui_installer")
     monkeypatch.setattr(sys, "platform", "win32")
@@ -524,10 +539,188 @@ def test_a_reinstall_repairs_the_private_python_it_reuses(tmp_path, monkeypatch)
     python_dir.mkdir()
     (python_dir / "python.exe").write_bytes(b"")
     pth = python_dir / "python311._pth"
-    pth.write_text("python311.zip\n.\nimport site\n", encoding="utf-8")
-    passes = lambda args: subprocess.CompletedProcess(args, 0)
+    pth.write_text(left, encoding="utf-8")
+    seen = []
+
+    def passes(args):
+        seen.append(pth.read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess(args, 0)
+
     assert gui._find_embedded_python(tmp_path, passes) == str(python_dir / "python.exe")
-    assert ".." in pth.read_text(encoding="utf-8").splitlines()
+    assert seen == [PRIVATE_PTH], "pip was checked with the ._pth as it was"
+
+
+@pytest.mark.parametrize("left", [LEGACY_PTH[1], PRIVATE_PTH], ids=["to repair", "repaired"])
+def test_a_private_python_setup_cannot_repair_is_neither_reused_nor_replaced(tmp_path,
+                                                                            monkeypatch, left):
+    """Setup went on to reuse a Python whose ._pth it could not write, still
+    reading the user's own packages. Taken for broken, it would be deleted and
+    downloaded again, though it may work. Setup now stops and says why. One
+    whose ._pth needs no repair is reused without writing it."""
+    import importlib
+    import stat
+    gui = importlib.import_module("Installer.gui_installer")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(gui, "_check_python", lambda path, run: True)
+    python_dir = tmp_path / "python"
+    python_dir.mkdir()
+    exe = python_dir / "python.exe"
+    exe.write_bytes(b"")
+    pth = python_dir / "python311._pth"
+    pth.write_text(left, encoding="utf-8")
+    os.chmod(pth, stat.S_IREAD)
+    checks = []
+    try:
+        if os.access(pth, os.W_OK):
+            pytest.skip("this user can write a read-only file")
+        run = lambda args: checks.append(args) or subprocess.CompletedProcess(args, 0)
+        if left == PRIVATE_PTH:
+            assert gui._find_embedded_python(tmp_path, run) == str(exe)
+        else:
+            with pytest.raises(OSError, match="could not update"):
+                gui._find_embedded_python(tmp_path, run)
+            assert not checks, "the Python was checked and reused as it was"
+        assert pth.read_text(encoding="utf-8") == left and exe.exists()
+    finally:
+        os.chmod(pth, stat.S_IREAD | stat.S_IWRITE)
+
+
+class FullDisk:
+    """A file being written to a disk that fills up. While writing, half the
+    text reaches the disk before the write fails. On flush, nothing reaches it
+    and the flush fails, as does the close that would flush it."""
+
+    def __init__(self, file, at):
+        self.file, self.at, self.held = file, at, ""
+
+    def write(self, text):
+        if self.at == "while writing":
+            self.file.write(text[:len(text) // 2])
+            self.file.flush()
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        self.held += text
+        return len(text)
+
+    def flush(self):
+        if self.held:
+            self.held = ""
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def fileno(self):
+        return self.file.fileno()
+
+    def close(self):
+        self.file.close()
+        self.flush()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+@pytest.mark.parametrize("at", ["while writing", "on flush", "on replace"])
+def test_a_pth_repair_that_fails_partway_leaves_the_python_as_it_was(tmp_path, monkeypatch,
+                                                                     at):
+    """The ._pth was rewritten in place, so a full disk left it empty, and the
+    plugin could no longer be imported, or half written, and Python would not
+    start. The repair is now written beside it and takes its place only once
+    whole, so a failure at any point leaves the old ._pth as it was, with
+    nothing left beside it, and setup stops before checking the Python."""
+    import builtins
+    import importlib
+    gui = importlib.import_module("Installer.gui_installer")
+    monkeypatch.setattr(sys, "platform", "win32")
+    checked = lambda *args: pytest.fail("the Python was checked")
+    monkeypatch.setattr(gui, "_check_python", checked)
+    python_dir = tmp_path / "python"
+    python_dir.mkdir()
+    (python_dir / "python.exe").write_bytes(b"")
+    pth = python_dir / "python311._pth"
+    pth.write_bytes(LEGACY_PTH[1].replace("\n", "\r\n").encode())
+    before = pth.read_bytes()
+    real_open = io.open
+
+    def opener(file, mode="r", *args, **kwargs):
+        opened = real_open(file, mode, *args, **kwargs)
+        return FullDisk(opened, at) if "w" in mode and at != "on replace" else opened
+
+    def refuse(source, destination):
+        raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+
+    with monkeypatch.context() as m:
+        # Setup's own writes go through open, pathlib's through io.open.
+        m.setattr(builtins, "open", opener)
+        m.setattr(io, "open", opener)
+        if at == "on replace":
+            m.setattr(os, "replace", refuse)
+        with pytest.raises(OSError, match="could not update"):
+            gui._find_embedded_python(tmp_path, checked)
+    assert pth.read_bytes() == before, "the old ._pth was lost"
+    assert sorted(path.name for path in python_dir.iterdir()) == ["python.exe", "python311._pth"]
+
+
+def test_a_fresh_private_python_keeps_python_orgs_pth_on_a_full_disk(tmp_path, monkeypatch):
+    """Written in place, the new ._pth could be cut after its first line.
+    Repaired on the next attempt, that one lacked the folder Python's own
+    modules load from, yet passed the checks for reuse. It is now written as
+    a repair is, so python.org's is left whole for the next attempt."""
+    import builtins
+    import importlib
+    import zipfile
+    from types import SimpleNamespace
+    gui = importlib.import_module("Installer.gui_installer")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("python.exe", b"")
+        zf.writestr("python311._pth", STOCK_PTH)
+    monkeypatch.setattr(gui, "_download_with_progress",
+                        lambda url, callback=None: archive.getvalue())
+    app = gui.InstallerApp.__new__(gui.InstallerApp)
+    app.repo_root = tmp_path
+    app.root = SimpleNamespace(after=lambda delay, callback, *args: callback(*args))
+    app._log = app._set_progress = app._pulse = lambda *args: None
+    real_open = io.open
+
+    def opener(file, mode="r", *args, **kwargs):
+        opened = real_open(file, mode, *args, **kwargs)
+        # Text only: the zip is extracted in binary.
+        return FullDisk(opened, "while writing") if mode == "w" else opened
+
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "open", opener)
+        m.setattr(io, "open", opener)
+        with pytest.raises(OSError):
+            app._setup_embedded_python_windows()
+    python_dir = tmp_path / "python"
+    assert (python_dir / "python311._pth").read_text(encoding="utf-8") == STOCK_PTH
+    assert sorted(path.name for path in python_dir.iterdir()) == ["python.exe", "python311._pth"]
+
+
+def test_on_a_mac_a_pth_beside_python_is_left_alone(tmp_path, monkeypatch):
+    """Only Windows' embeddable Python reads a ._pth, and only that one is
+    setup's to repair. On a Mac setup rewrote one it found beside python3,
+    with Windows paths and site off. It is neither read nor rewritten now,
+    and the Python there is checked, and its pip, as before."""
+    import importlib
+    gui = importlib.import_module("Installer.gui_installer")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(gui, "_patch_pth", lambda text: pytest.fail("the ._pth was read to repair"))
+    exe = tmp_path / "python" / "bin" / "python3"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    pth = exe.parent / "python3._pth"
+    pth.write_bytes(b"../lib/python3.11\nimport site\n")
+    checks = []
+
+    def passes(args):
+        checks.append(args[1])
+        return subprocess.CompletedProcess(args, 0)
+
+    assert gui._find_embedded_python(tmp_path, passes) == str(exe)
+    assert checks == ["-c", "-m"], "the version and pip checks did not both run"
+    assert pth.read_bytes() == b"../lib/python3.11\nimport site\n"
 
 
 def test_the_gui_installer_opens_no_console_windows():
