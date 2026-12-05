@@ -71,8 +71,8 @@ which is where retimers tear, melt and double lines.
 - An internet connection during setup and the first render, which downloads
   about 50 MB. Setup installs a private Python for Upflow2x automatically.
 
-The installer window lists these before it installs anything, and the (i)
-at the top of the panel shows them again.
+Setup lists these requirements before installing. In v0.5.2, open **Settings**
+and hover over the info icon beside the version number to see them again.
 
 ## Install
 
@@ -141,7 +141,7 @@ re-run the installer if you move it.
 Marking frames is optional, see
 [Choose the frames yourself](#choose-the-frames-yourself).
 
-![The Upflow2x panel open in DaVinci Resolve Studio, with Hero walk.mp4 on V1 and its render on V2.](https://upflow2x.com/assets/demo/resolve.jpg)
+![The Upflow2x 0.5.2 panel in DaVinci Resolve Studio on Windows. On the left is the main panel, with the clip's name, Upscaling and Interpolate both off, Render, and a Settings button. On the right is Settings, with Analyse and Threshold, Output, Save to, Render chime turned on, Check for Updates, and Back.](https://upflow2x.com/assets/demo/panel-0.5.2.png)
 
 The render runs in the background and the panel shows progress and the time
 left, so Resolve stays usable while it works. **Stop** ends it early and
@@ -288,6 +288,7 @@ afterwards.
 | Problem | Fix |
 |---|---|
 | Mac setup stops at "Downloading Python" with `CERTIFICATE_VERIFY_FAILED` | Setup v0.5.1 reads web certificates from a folder that only python.org's Python 3.13 fills. Quit setup and start it from Terminal with the certificates every Mac has: `SSL_CERT_FILE=/etc/ssl/cert.pem ~/Downloads/Upflow2xInstaller.app/Contents/MacOS/Upflow2xInstaller`, changing the path if the app isn't in Downloads. Leave Terminal open until setup finishes. |
+| On Windows after an update, "This Python cannot load the packages Upflow2x needs" | If you installed with `Upflow2xInstaller.exe` before v0.5.2, rerun setup from v0.5.2 or newer. An in-panel update does not repair the plugin's private Python. For a [manual install](#manual), install `numpy` and `opencv-python` in the Python you configured for Upflow2x instead. If renders work, you don't need to change anything. |
 | Resolve says you need Studio | Since 19.1 the free edition blocks script panels. Upflow2x needs Studio. |
 | Clicking Upflow2x does nothing, or "Plugin folder not configured" | The plugin folder moved or was deleted after installing, and Workspace → Console says `UI script not found`. Run the installer again. After a manual install, re-run `python Installer/install_upflow2x.py` from where the folder is now. |
 | "Could not reach Resolve" | Open the panel from Workspace → Scripts, not from a terminal. |
