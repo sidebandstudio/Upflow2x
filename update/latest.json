@@ -1,11 +1,11 @@
 {
-  "version": "0.5.1",
+  "version": "0.5.2",
   "macos": {
-    "url": "https://github.com/sidebandstudio/Upflow2x/releases/download/v0.5.1/upflow2x-mac.zip",
-    "sha256": "25a988c160d525f9cd6bfd98ad1482d1316407c0cb50eafdc05b851309b7ba3b"
+    "url": "https://github.com/sidebandstudio/Upflow2x/releases/download/v0.5.2/upflow2x-mac.zip",
+    "sha256": "539a1a8dff9748eefcb9683f3d162b7e22f10fce19ccee718fd03c162dc9d17f"
   },
   "windows": {
-    "url": "https://github.com/sidebandstudio/Upflow2x/releases/download/v0.5.1/upflow2x-win.zip",
-    "sha256": "0d62a917f82d5bc0e6d0d5b5c43049e3035e55d80f5c1341b8278b9084ead8ce"
+    "url": "https://github.com/sidebandstudio/Upflow2x/releases/download/v0.5.2/upflow2x-win.zip",
+    "sha256": "31ad306fb003faf12d1caaed7bfa27ba8b4be696610a0ebb0b7fb8b3f6f8f629"
   }
 }
