@@ -389,4 +389,6 @@ CC0. Its wind is made from noise.
 
 ## Questions
 
+Ask on the [Sideband Discord](https://discord.gg/zq3qqSdwgG), or:
+
 Email `hello@sideband.studio`
